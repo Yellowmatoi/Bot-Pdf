@@ -15,6 +15,7 @@ const GRAPH = "https://graph.facebook.com/v21.0";
 const auth = { Authorization: `Bearer ${WA_TOKEN}` };
 const MAX_IMAGES = 30;
 const SESSION_TTL = 30 * 60 * 1000;
+const ACK_DELAY = 7000;
 
 const app = express();
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -53,7 +54,7 @@ const HELP = "Envie suas imagens e depois digite *pdf* para receber tudo em um P
 
 function touch(from) {
   let s = sessions.get(from);
-  if (!s) { s = { images: [], timer: null }; sessions.set(from, s); }
+  if (!s) { s = { images: [], timer: null, ackTimer: null }; sessions.set(from, s); }
   clearTimeout(s.timer);
   s.timer = setTimeout(() => sessions.delete(from), SESSION_TTL);
   return s;
@@ -62,32 +63,44 @@ function touch(from) {
 async function addImage(msg) {
   const s = touch(msg.from);
   if (s.images.length >= MAX_IMAGES) {
-    return sendText(msg.from, `Limite de ${MAX_IMAGES} imagens. Digite *pdf* para gerar.`);
+    return sendText(msg.from, `Limite de ${MAX_IMAGES} imagens. Digite *.pdf* para gerar.`);
   }
   const meta = await (await fetch(`${GRAPH}/${msg.image.id}`, { headers: auth })).json();
   const img = await fetch(meta.url, { headers: auth });
   const jpg = await sharp(Buffer.from(await img.arrayBuffer())).rotate().jpeg({ quality: 85 }).toBuffer();
 
   s.images.push({ ts: Number(msg.timestamp), bytes: jpg });
-  if (s.images.length === 1) await sendText(msg.from, "Imagem recebida. Envie mais ou digite *pdf*.");
+
+  // confirmação única: reinicia o timer a cada imagem processada
+  clearTimeout(s.ackTimer);
+  s.ackTimer = setTimeout(() => {
+    if (sessions.get(msg.from) !== s) return; // sessão já limpa ou finalizada
+    const n = s.images.length;
+    sendText(msg.from, `${n} ${n === 1 ? "imagem recebida" : "imagens recebidas"}. Envie mais ou digite *.pdf*.`)
+      .catch((e) => console.error("Erro:", e));
+  }, ACK_DELAY);
 }
 
 async function handleText(msg) {
-  console.log("texto recebido:", JSON.stringify(msg.text.body));
   const text = msg.text.body.trim().toLowerCase();
-  const m = text.match(/^[.,]\s*(pdf|limpar)$/);
+  const m = text.match(/^[.,]\s*(pdf|limpar)$/); // aceita .pdf  ,pdf  . pdf  .limpar  ,limpar
   const cmd = m?.[1];
   const s = sessions.get(msg.from);
 
   if (cmd === "limpar") {
-  const n = s?.images.length ?? 0;
-  if (s) { clearTimeout(s.timer); sessions.delete(msg.from); }
-  return sendText(msg.from, n ? `${n} imagem(ns) descartada(s).` : "Nada para descartar.");
-}
+    if (s) {
+      clearTimeout(s.timer);
+      clearTimeout(s.ackTimer);
+      sessions.delete(msg.from);
+    }
+    return sendText(msg.from, "Imagens descartadas.");
+  }
+
   if (cmd === "pdf") {
     if (!s || !s.images.length) return sendText(msg.from, "Você ainda não enviou nenhuma imagem.");
     sessions.delete(msg.from);
     clearTimeout(s.timer);
+    clearTimeout(s.ackTimer);
     try {
       return await buildAndSendPdf(msg.from, s.images);
     } catch (e) {
@@ -95,6 +108,7 @@ async function handleText(msg) {
       return sendText(msg.from, "Erro ao gerar o PDF. Tente novamente.");
     }
   }
+
   return sendText(msg.from, HELP);
 }
 

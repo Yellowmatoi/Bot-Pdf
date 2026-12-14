@@ -44,8 +44,8 @@ app.post("/webhook", (req, res) => {
   processed.add(msg.id);
 
   const job = msg.type === "image" ? addImage(msg)
-            : msg.type === "text"  ? handleText(msg)
-            : sendText(msg.from, HELP);
+    : msg.type === "text" ? handleText(msg)
+      : sendText(msg.from, HELP);
   job.catch((e) => console.error("Erro:", e));
 });
 
@@ -73,13 +73,16 @@ async function addImage(msg) {
 }
 
 async function handleText(msg) {
-  const cmd = msg.text.body.trim().toLowerCase().replace(/[^a-zà-ú]/g, "");
+  const text = msg.text.body.trim().toLowerCase();
+  const m = text.match(/^[.,]\s*(pdf|limpar)$/);
+  const cmd = m?.[1];
   const s = sessions.get(msg.from);
 
   if (cmd === "limpar") {
-    if (s) { clearTimeout(s.timer); sessions.delete(msg.from); }
-    return sendText(msg.from, "Imagens descartadas.");
-  }
+  const n = s?.images.length ?? 0;
+  if (s) { clearTimeout(s.timer); sessions.delete(msg.from); }
+  return sendText(msg.from, n ? `${n} imagem(ns) descartada(s).` : "Nada para descartar.");
+}
   if (cmd === "pdf") {
     if (!s || !s.images.length) return sendText(msg.from, "Você ainda não enviou nenhuma imagem.");
     sessions.delete(msg.from);

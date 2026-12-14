@@ -49,7 +49,7 @@ app.post("/webhook", (req, res) => {
   else console.log("Tipo ignorado:", msg.type); // sem resposta
 });
 
-const HELP = "Envie suas imagens e depois digite *pdf* para receber tudo em um PDF. Digite *limpar* para recomeçar.";
+const HELP = "Envie suas imagens e o PDF é gerado automaticamente. Digite *.pdf* para gerar na hora ou *.limpar* para descartar.";
 
 function touch(from) {
   let s = sessions.get(from);
@@ -61,6 +61,8 @@ function touch(from) {
 
 async function addImage(msg) {
   const s = touch(msg.from);
+  const caption = (msg.image.caption || "").trim().toLowerCase();
+  if (/^[.,]\s*pdf$/.test(caption)) s.fast = true; // legenda .pdf = não esperar tanto
   if (s.images.length >= MAX_IMAGES) {
     return sendText(msg.from, `Limite de ${MAX_IMAGES} imagens. Digite *.pdf* para gerar.`);
   }
@@ -78,9 +80,10 @@ async function addImage(msg) {
 
   // só agenda quando não há mais imagem sendo baixada
   if (s.pending === 0) {
-    clearTimeout(s.ackTimer);
-    s.ackTimer = setTimeout(() => finalize(msg.from, s).catch((e) => console.error("Erro:", e)), AUTO_DELAY);
-  }
+  clearTimeout(s.ackTimer);
+  const delay = s.fast ? 2000 : AUTO_DELAY;
+  s.ackTimer = setTimeout(() => finalize(msg.from, s).catch((e) => console.error("Erro:", e)), delay);
+}
 }
 
 async function finalize(from, s) {

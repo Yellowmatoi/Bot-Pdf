@@ -15,7 +15,7 @@ const GRAPH = "https://graph.facebook.com/v21.0";
 const auth = { Authorization: `Bearer ${WA_TOKEN}` };
 const MAX_IMAGES = 30;
 const SESSION_TTL = 30 * 60 * 1000;
-const ACK_DELAY = 7000;
+const AUTO_DELAY = 6000;
 
 const app = express();
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -35,26 +35,25 @@ app.post("/webhook", (req, res) => {
   const sig = req.get("x-hub-signature-256") || "";
   const expected = "sha256=" + crypto.createHmac("sha256", APP_SECRET).update(req.rawBody).digest("hex");
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
-  console.error("Assinatura inválida");
-  return res.sendStatus(401);
-}
-res.sendStatus(200);
+    console.error("Assinatura inválida");
+    return res.sendStatus(401);
+  }
+  res.sendStatus(200);
 
-const msg = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-if (!msg || processed.has(msg.id)) return;
-console.log("Mensagem:", msg.type);
+  const msg = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+  if (!msg || processed.has(msg.id)) return;
+  console.log("Mensagem:", msg.type);
 
-  const job = msg.type === "image" ? addImage(msg)
-    : msg.type === "text" ? handleText(msg)
-      : sendText(msg.from, HELP);
-  job.catch((e) => console.error("Erro:", e));
+  if (msg.type === "image") addImage(msg).catch((e) => console.error("Erro:", e));
+  else if (msg.type === "text") handleText(msg).catch((e) => console.error("Erro:", e));
+  else console.log("Tipo ignorado:", msg.type); // sem resposta
 });
 
 const HELP = "Envie suas imagens e depois digite *pdf* para receber tudo em um PDF. Digite *limpar* para recomeçar.";
 
 function touch(from) {
   let s = sessions.get(from);
-  if (!s) { s = { images: [], timer: null, ackTimer: null }; sessions.set(from, s); }
+  if (!s) { s = { images: [], pending: 0, timer: null, ackTimer: null }; sessions.set(from, s); }
   clearTimeout(s.timer);
   s.timer = setTimeout(() => sessions.delete(from), SESSION_TTL);
   return s;
@@ -65,25 +64,41 @@ async function addImage(msg) {
   if (s.images.length >= MAX_IMAGES) {
     return sendText(msg.from, `Limite de ${MAX_IMAGES} imagens. Digite *.pdf* para gerar.`);
   }
-  const meta = await (await fetch(`${GRAPH}/${msg.image.id}`, { headers: auth })).json();
-  const img = await fetch(meta.url, { headers: auth });
-  const jpg = await sharp(Buffer.from(await img.arrayBuffer())).rotate().jpeg({ quality: 85 }).toBuffer();
 
-  s.images.push({ ts: Number(msg.timestamp), bytes: jpg });
+  clearTimeout(s.ackTimer); // chegou imagem nova: cancela a geração agendada
+  s.pending++;
+  try {
+    const meta = await (await fetch(`${GRAPH}/${msg.image.id}`, { headers: auth })).json();
+    const img = await fetch(meta.url, { headers: auth });
+    const jpg = await sharp(Buffer.from(await img.arrayBuffer())).rotate().jpeg({ quality: 85 }).toBuffer();
+    s.images.push({ ts: Number(msg.timestamp), bytes: jpg });
+  } finally {
+    s.pending--;
+  }
 
-  // confirmação única: reinicia o timer a cada imagem processada
+  // só agenda quando não há mais imagem sendo baixada
+  if (s.pending === 0) {
+    clearTimeout(s.ackTimer);
+    s.ackTimer = setTimeout(() => finalize(msg.from, s).catch((e) => console.error("Erro:", e)), AUTO_DELAY);
+  }
+}
+
+async function finalize(from, s) {
+  if (sessions.get(from) !== s || !s.images.length) return; // já limpa ou finalizada
+  sessions.delete(from);
+  clearTimeout(s.timer);
   clearTimeout(s.ackTimer);
-  s.ackTimer = setTimeout(() => {
-    if (sessions.get(msg.from) !== s) return; // sessão já limpa ou finalizada
-    const n = s.images.length;
-    sendText(msg.from, `${n} ${n === 1 ? "imagem recebida" : "imagens recebidas"}. Envie mais ou digite *.pdf*.`)
-      .catch((e) => console.error("Erro:", e));
-  }, ACK_DELAY);
+  try {
+    await buildAndSendPdf(from, s.images);
+  } catch (e) {
+    console.error("Falha ao gerar/enviar PDF:", e);
+    await sendText(from, "Erro ao gerar o PDF. Envie as imagens novamente.");
+  }
 }
 
 async function handleText(msg) {
   const text = msg.text.body.trim().toLowerCase();
-  const m = text.match(/^[.,]\s*(pdf|limpar)$/); // aceita .pdf  ,pdf  . pdf  .limpar  ,limpar
+  const m = text.match(/^[.,]\s*(pdf|limpar)$/);
   const cmd = m?.[1];
   const s = sessions.get(msg.from);
 
@@ -98,15 +113,7 @@ async function handleText(msg) {
 
   if (cmd === "pdf") {
     if (!s || !s.images.length) return sendText(msg.from, "Você ainda não enviou nenhuma imagem.");
-    sessions.delete(msg.from);
-    clearTimeout(s.timer);
-    clearTimeout(s.ackTimer);
-    try {
-      return await buildAndSendPdf(msg.from, s.images);
-    } catch (e) {
-      console.error("Falha ao gerar/enviar PDF:", e);
-      return sendText(msg.from, "Erro ao gerar o PDF. Tente novamente.");
-    }
+    return finalize(msg.from, s);
   }
 
   return sendText(msg.from, HELP);

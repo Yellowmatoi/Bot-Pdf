@@ -34,14 +34,14 @@ app.post("/webhook", (req, res) => {
   const sig = req.get("x-hub-signature-256") || "";
   const expected = "sha256=" + crypto.createHmac("sha256", APP_SECRET).update(req.rawBody).digest("hex");
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
-    return res.sendStatus(401);
-  }
-  res.sendStatus(200);
+  console.error("Assinatura inválida");
+  return res.sendStatus(401);
+}
+res.sendStatus(200);
 
-  const msg = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-  if (!msg || processed.has(msg.id)) return;
-  if (processed.size > 5000) processed.clear();
-  processed.add(msg.id);
+const msg = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+if (!msg || processed.has(msg.id)) return;
+console.log("Mensagem:", msg.type);
 
   const job = msg.type === "image" ? addImage(msg)
     : msg.type === "text" ? handleText(msg)
@@ -73,6 +73,7 @@ async function addImage(msg) {
 }
 
 async function handleText(msg) {
+  console.log("texto recebido:", JSON.stringify(msg.text.body));
   const text = msg.text.body.trim().toLowerCase();
   const m = text.match(/^[.,]\s*(pdf|limpar)$/);
   const cmd = m?.[1];

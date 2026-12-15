@@ -188,4 +188,121 @@ async function send(to, payload) {
   if (!r.ok) console.error("Erro ao enviar:", await r.text());
 }
 
+
+
+const sharp = require("sharp");
+
+let cvPromise;
+function getCv() {
+  if (!cvPromise) {
+    cvPromise = (async () => {
+      let cv = require("@techstark/opencv-js");
+      if (cv instanceof Promise) cv = await cv;
+      else if (!cv.Mat) await new Promise((r) => { cv.onRuntimeInitialized = r; });
+      return cv;
+    })();
+  }
+  return cvPromise;
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// ordena: topo-esq, topo-dir, baixo-dir, baixo-esq
+function orderCorners(pts) {
+  const sum = pts.map((p) => p.x + p.y);
+  const diff = pts.map((p) => p.x - p.y);
+  return [
+    pts[sum.indexOf(Math.min(...sum))],   // TL
+    pts[diff.indexOf(Math.max(...diff))], // TR
+    pts[sum.indexOf(Math.max(...sum))],   // BR
+    pts[diff.indexOf(Math.min(...diff))], // BL
+  ];
+}
+
+// detecta o papel numa imagem reduzida; devolve 4 cantos em coordenadas relativas (0..1) ou null
+async function findDocument(cv, buf) {
+  const { data, info } = await sharp(buf)
+    .resize({ width: 500, height: 500, fit: "inside" })
+    .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const W = info.width, H = info.height;
+
+  const mats = [];
+  const keep = (m) => { mats.push(m); return m; };
+  try {
+    const src = keep(cv.matFromImageData({ data: new Uint8ClampedArray(data), width: W, height: H }));
+    const gray = keep(new cv.Mat());
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+
+    const edges = keep(new cv.Mat());
+    cv.Canny(gray, edges, 50, 150);
+    const kernel = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)));
+    cv.dilate(edges, edges, kernel);
+
+    const contours = keep(new cv.MatVector());
+    const hier = keep(new cv.Mat());
+    cv.findContours(edges, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+    let best = null, bestArea = 0;
+    for (let i = 0; i < contours.size(); i++) {
+      const c = contours.get(i);
+      const peri = cv.arcLength(c, true);
+      const approx = new cv.Mat();
+      cv.approxPolyDP(c, approx, 0.02 * peri, true);
+      if (approx.rows === 4 && cv.isContourConvex(approx)) {
+        const area = cv.contourArea(approx);
+        if (area > bestArea) {
+          bestArea = area;
+          best = [0, 1, 2, 3].map((k) => ({ x: approx.intPtr(k, 0)[0], y: approx.intPtr(k, 0)[1] }));
+        }
+      }
+      approx.delete(); c.delete();
+    }
+    // exige que o papel ocupe pelo menos 20% da foto
+    if (!best || bestArea < 0.2 * W * H) return null;
+    return orderCorners(best).map((p) => ({ x: p.x / W, y: p.y / H }));
+  } finally {
+    mats.forEach((m) => m.delete());
+  }
+}
+
+// recorta e endireita; devolve JPEG buffer, ou o original se não achar o documento
+async function cropDocument(buf) {
+  const cv = await getCv();
+  const base = await sharp(buf).rotate().resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true }).toBuffer();
+  const rel = await findDocument(cv, base);
+  if (!rel) return { buf: base, found: false };
+
+  const { data, info } = await sharp(base).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const W = info.width, H = info.height;
+  const pts = rel.map((p) => ({ x: p.x * W, y: p.y * H }));
+
+  const outW = Math.round(Math.max(dist(pts[0], pts[1]), dist(pts[3], pts[2])));
+  const outH = Math.round(Math.max(dist(pts[0], pts[3]), dist(pts[1], pts[2])));
+  if (outW < 200 || outH < 200) return { buf: base, found: false };
+
+  const mats = [];
+  const keep = (m) => { mats.push(m); return m; };
+  try {
+    const src = keep(cv.matFromImageData({ data: new Uint8ClampedArray(data), width: W, height: H }));
+    const from = keep(cv.matFromArray(4, 1, cv.CV_32FC2, pts.flatMap((p) => [p.x, p.y])));
+    const to = keep(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, outW, 0, outW, outH, 0, outH]));
+    const M = keep(cv.getPerspectiveTransform(from, to));
+    const dst = keep(new cv.Mat());
+    cv.warpPerspective(src, dst, M, new cv.Size(outW, outH), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+    const m = Math.max(2, Math.round(0.008 * Math.min(outW, outH))); // tira a franja da mesa nas bordas
+    const out = await sharp(Buffer.from(dst.data), { raw: { width: outW, height: outH, channels: 4 } })
+      .removeAlpha()
+      .extract({ left: m, top: m, width: outW - 2 * m, height: outH - 2 * m })
+      .jpeg({ quality: 92 }).toBuffer();
+    return { buf: out, found: true };
+  } finally {
+    mats.forEach((m) => m.delete());
+  }
+}
+
+module.exports = { cropDocument };
+
+
+
 app.listen(PORT, () => console.log(`Rodando na porta ${PORT}`));

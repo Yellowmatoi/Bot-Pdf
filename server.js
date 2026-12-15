@@ -11,11 +11,14 @@ const APP_SECRET = clean(process.env.APP_SECRET);
 const WA_TOKEN = clean(process.env.WA_TOKEN);
 const PHONE_NUMBER_ID = clean(process.env.PHONE_NUMBER_ID);
 
+
 const GRAPH = "https://graph.facebook.com/v21.0";
 const auth = { Authorization: `Bearer ${WA_TOKEN}` };
+const SCAN_MODE = process.env.SCAN_MODE || "bw";
 const MAX_IMAGES = 30;
 const SESSION_TTL = 30 * 60 * 1000;
 const AUTO_DELAY = 6000;
+
 
 const app = express();
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -59,6 +62,34 @@ function touch(from) {
   return s;
 }
 
+async function scanImage(input) {
+  const base = await sharp(input)
+    .rotate()
+    .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+    .toBuffer();
+
+  // "iluminação" do papel = versão muito borrada; dividir a foto por ela remove sombras
+  if (SCAN_MODE === "color") {
+    const invBlur = await sharp(base).grayscale().blur(30).negate().toColourspace("srgb").toBuffer();
+    return sharp(base)
+      .composite([{ input: invBlur, blend: "colour-dodge" }])
+      .normalise({ lower: 1, upper: 80 })
+      .modulate({ saturation: 1.2 })
+      .sharpen()
+      .jpeg({ quality: 85 })
+      .toBuffer();
+  }
+
+  const gray = await sharp(base).grayscale().toBuffer();
+  const invBlur = await sharp(gray).blur(30).negate().toBuffer();
+  const flat = await sharp(gray).composite([{ input: invBlur, blend: "colour-dodge" }]).toBuffer();
+  return sharp(flat)
+    .normalise({ lower: 2, upper: 70 })
+    .sharpen()
+    .jpeg({ quality: 85 })
+    .toBuffer();
+}
+
 async function addImage(msg) {
   const s = touch(msg.from);
   const caption = (msg.image.caption || "").trim().toLowerCase();
@@ -72,7 +103,7 @@ async function addImage(msg) {
   try {
     const meta = await (await fetch(`${GRAPH}/${msg.image.id}`, { headers: auth })).json();
     const img = await fetch(meta.url, { headers: auth });
-    const jpg = await sharp(Buffer.from(await img.arrayBuffer())).rotate().jpeg({ quality: 85 }).toBuffer();
+    const jpg = await scanImage(Buffer.from(await img.arrayBuffer()));
     s.images.push({ ts: Number(msg.timestamp), bytes: jpg });
   } finally {
     s.pending--;
@@ -80,10 +111,10 @@ async function addImage(msg) {
 
   // só agenda quando não há mais imagem sendo baixada
   if (s.pending === 0) {
-  clearTimeout(s.ackTimer);
-  const delay = s.fast ? 2000 : AUTO_DELAY;
-  s.ackTimer = setTimeout(() => finalize(msg.from, s).catch((e) => console.error("Erro:", e)), delay);
-}
+    clearTimeout(s.ackTimer);
+    const delay = s.fast ? 2000 : AUTO_DELAY;
+    s.ackTimer = setTimeout(() => finalize(msg.from, s).catch((e) => console.error("Erro:", e)), delay);
+  }
 }
 
 async function finalize(from, s) {
@@ -121,6 +152,8 @@ async function handleText(msg) {
 
   return sendText(msg.from, HELP);
 }
+
+
 
 async function buildAndSendPdf(to, images) {
   images.sort((a, b) => a.ts - b.ts);

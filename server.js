@@ -14,7 +14,7 @@ const PHONE_NUMBER_ID = clean(process.env.PHONE_NUMBER_ID);
 
 const GRAPH = "https://graph.facebook.com/v21.0";
 const auth = { Authorization: `Bearer ${WA_TOKEN}` };
-const SCAN_MODE = process.env.SCAN_MODE || "bw"; // "bw" (preto e branco) ou "color"
+const SCAN_MODE = process.env.SCAN_MODE || "bw"; // "bw" (cinza limpo), "text" (P&B puro) ou "color"
 const AUTO_CROP = process.env.AUTO_CROP !== "off"; // AUTO_CROP=off desliga o recorte
 const MAX_IMAGES = 30;
 const SESSION_TTL = 30 * 60 * 1000;
@@ -81,6 +81,7 @@ async function addImage(msg) {
     const meta = await (await fetch(`${GRAPH}/${msg.image.id}`, { headers: auth })).json();
     const img = await fetch(meta.url, { headers: auth });
     const jpg = await scanImage(Buffer.from(await img.arrayBuffer()));
+    console.log(`Imagem digitalizada (${SCAN_MODE}) - ${Math.round(jpg.length / 1024)} KB`);
     s.images.push({ ts: Number(msg.timestamp), bytes: jpg });
   } finally {
     s.pending--;
@@ -159,6 +160,7 @@ async function scanImage(input) {
   const gray = await sharp(base).grayscale().toBuffer();
   const invBlur = await sharp(gray).blur(30).negate().toBuffer();
   const flat = await sharp(gray).composite([{ input: invBlur, blend: "colour-dodge" }]).toBuffer();
+  if (SCAN_MODE === "text") return sharp(flat).threshold(185).jpeg({ quality: 90 }).toBuffer(); // P&B puro
   return sharp(flat).normalise({ lower: 2, upper: 70 }).sharpen().jpeg({ quality: 85 }).toBuffer();
 }
 
@@ -310,4 +312,6 @@ async function send(to, payload) {
   if (!r.ok) console.error("Erro ao enviar:", await r.text());
 }
 
-app.listen(PORT, () => console.log(`Rodando na porta ${PORT}`));
+app.listen(PORT, () =>
+  console.log(`Rodando na porta ${PORT} | versão: digitalização | modo=${SCAN_MODE} | recorte=${AUTO_CROP ? "on" : "off"}`)
+);

@@ -1,4 +1,5 @@
 require("dotenv").config();
+const { cropDocument } = require("./docscan");
 const express = require("express");
 const crypto = require("crypto");
 const sharp = require("sharp");
@@ -63,12 +64,15 @@ function touch(from) {
 }
 
 async function scanImage(input) {
-  const base = await sharp(input)
-    .rotate()
-    .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
-    .toBuffer();
+  let base;
+  try {
+    if (process.env.AUTO_CROP === "off") throw new Error("recorte desligado");
+    base = (await cropDocument(input)).buf; // recorta e endireita; se não achar o papel, devolve a foto inteira
+  } catch (e) {
+    if (e.message !== "recorte desligado") console.error("Recorte falhou, usando foto inteira:", e.message);
+    base = await sharp(input).rotate().resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true }).toBuffer();
+  }
 
-  // "iluminação" do papel = versão muito borrada; dividir a foto por ela remove sombras
   if (SCAN_MODE === "color") {
     const invBlur = await sharp(base).grayscale().blur(30).negate().toColourspace("srgb").toBuffer();
     return sharp(base)
@@ -83,11 +87,7 @@ async function scanImage(input) {
   const gray = await sharp(base).grayscale().toBuffer();
   const invBlur = await sharp(gray).blur(30).negate().toBuffer();
   const flat = await sharp(gray).composite([{ input: invBlur, blend: "colour-dodge" }]).toBuffer();
-  return sharp(flat)
-    .normalise({ lower: 2, upper: 70 })
-    .sharpen()
-    .jpeg({ quality: 85 })
-    .toBuffer();
+  return sharp(flat).normalise({ lower: 2, upper: 70 }).sharpen().jpeg({ quality: 85 }).toBuffer();
 }
 
 async function addImage(msg) {
@@ -160,7 +160,8 @@ async function buildAndSendPdf(to, images) {
   const pdf = await PDFDocument.create();
   for (const { bytes } of images) {
     const emb = await pdf.embedJpg(bytes);
-    const [pw, ph, m] = [595, 842, 20];
+    const land = emb.width > emb.height;
+    const [pw, ph, m] = land ? [842, 595, 20] : [595, 842, 20];
     const { width, height } = emb.scaleToFit(pw - m * 2, ph - m * 2);
     pdf.addPage([pw, ph]).drawImage(emb, { x: (pw - width) / 2, y: (ph - height) / 2, width, height });
   }

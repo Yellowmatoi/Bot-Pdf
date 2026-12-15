@@ -2,9 +2,14 @@
   "name": "bot-imagem-pdf",
   "version": "1.0.0",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
+    "@techstark/opencv-js": "^5.0.0-release.1",
     "dotenv": "^16.4.5",
     "express": "^4.21.0",
     "pdf-lib": "^1.17.1",

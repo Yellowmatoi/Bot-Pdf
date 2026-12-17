@@ -16,6 +16,14 @@ const GRAPH = "https://graph.facebook.com/v21.0";
 const auth = { Authorization: `Bearer ${WA_TOKEN}` };
 const SCAN_MODE = process.env.SCAN_MODE || "bw"; // "bw" (cinza limpo), "text" (P&B puro) ou "color"
 const AUTO_CROP = process.env.AUTO_CROP !== "off"; // AUTO_CROP=off desliga o recorte
+// API de digitalização (TextIn): só é usada se as duas credenciais estiverem definidas
+const TEXTIN_APP_ID = clean(process.env.TEXTIN_APP_ID);
+const TEXTIN_SECRET_CODE = clean(process.env.TEXTIN_SECRET_CODE);
+const TEXTIN_URL = process.env.TEXTIN_URL || "https://api.textin.com/ai/service/v1/crop_enhance_image";
+// -1 = a API só recorta/endireita e o tratamento é feito aqui (SCAN_MODE);
+//  3 = preto e branco, 5 = remove sombra, 2 = melhora e nitidez (a API devolve o resultado final)
+const TEXTIN_ENHANCE_MODE = Number(process.env.TEXTIN_ENHANCE_MODE ?? -1);
+const USE_API = Boolean(TEXTIN_APP_ID && TEXTIN_SECRET_CODE);
 const MAX_IMAGES = 30;
 const SESSION_TTL = 30 * 60 * 1000;
 const AUTO_DELAY = 6000; // ms sem imagem nova antes de gerar o PDF sozinho
@@ -132,16 +140,70 @@ async function handleText(msg) {
 }
 
 // ---------- digitalização (recorte + tratamento) ----------
+// chama a API: recorta na borda do papel e corrige a página curva
+async function textinCropEnhance(input) {
+  // aplica a rotação EXIF e limita o tamanho antes de enviar (o JPEG gerado não carrega metadados)
+  const body = await sharp(input)
+    .rotate()
+    .resize({ width: 2000, height: 2000, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  const qs = new URLSearchParams({
+    crop_image: "1",
+    dewarp_image: "1",
+    deblur_image: "0",
+    only_position: "0",
+    enhance_mode: String(TEXTIN_ENHANCE_MODE),
+  });
+  const res = await fetch(`${TEXTIN_URL}?${qs}`, {
+    method: "POST",
+    headers: {
+      "x-ti-app-id": TEXTIN_APP_ID,
+      "x-ti-secret-code": TEXTIN_SECRET_CODE,
+      "Content-Type": "application/octet-stream",
+    },
+    body,
+    signal: AbortSignal.timeout(25000),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.code !== 200) {
+    throw new Error(`HTTP ${res.status} code=${json.code} ${json.message || json.msg || ""}`.trim());
+  }
+  const img = json.result?.image_list?.[0]?.image;
+  if (!img) throw new Error("resposta sem imagem");
+  return Buffer.from(img.includes("base64,") ? img.split("base64,")[1] : img, "base64");
+}
+
 async function scanImage(input) {
-  let base;
-  try {
-    if (!AUTO_CROP) throw new Error("recorte desligado");
-    base = (await cropDocument(input)).buf; // se não achar o papel, devolve a foto inteira
-  } catch (e) {
-    if (e.message !== "recorte desligado") console.error("Recorte falhou, usando foto inteira:", e.message);
-    base = await sharp(input)
-      .rotate()
-      .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+  let base = null;
+  let apiFinal = false; // true = a API já aplicou o tratamento final
+
+  if (USE_API) {
+    try {
+      base = await textinCropEnhance(input);
+      apiFinal = TEXTIN_ENHANCE_MODE !== -1;
+    } catch (e) {
+      console.error("API de digitalização falhou, usando o processamento local:", e.message);
+    }
+  }
+
+  if (!base) {
+    try {
+      if (!AUTO_CROP) throw new Error("recorte desligado");
+      base = (await cropDocument(input)).buf; // se não achar o papel, devolve a foto inteira
+    } catch (e) {
+      if (e.message !== "recorte desligado") console.error("Recorte falhou, usando foto inteira:", e.message);
+      base = await sharp(input)
+        .rotate()
+        .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+        .toBuffer();
+    }
+  }
+
+  if (apiFinal) {
+    return sharp(base)
+      .resize({ width: 2000, height: 2000, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 90 })
       .toBuffer();
   }
 
@@ -313,5 +375,5 @@ async function send(to, payload) {
 }
 
 app.listen(PORT, () =>
-  console.log(`Rodando na porta ${PORT} | versão: digitalização | modo=${SCAN_MODE} | recorte=${AUTO_CROP ? "on" : "off"}`)
+  console.log(`Rodando na porta ${PORT} | versão: digitalização | modo=${SCAN_MODE} | recorte=${AUTO_CROP ? "on" : "off"} | api=${USE_API ? "TextIn (enhance " + TEXTIN_ENHANCE_MODE + ")" : "off"}`)
 );

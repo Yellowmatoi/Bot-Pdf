@@ -182,6 +182,7 @@ async function scanImage(input) {
     try {
       base = await textinCropEnhance(input);
       apiFinal = TEXTIN_ENHANCE_MODE !== -1;
+      console.log("API TextIn: ok");
     } catch (e) {
       console.error("API de digitalização falhou, usando o processamento local:", e.message);
     }
